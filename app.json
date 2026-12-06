@@ -17,7 +17,7 @@
       "bundleIdentifier": "com.t20mcq.t20mcq"
     },
     "android": {
-      "package": "com.t20mcq.t20mcq",
+      "package": "com.t20mcq.offline",
       "adaptiveIcon": {
         "backgroundColor": "#123C69",
         "foregroundImage": "./assets/android-icon-foreground.png",

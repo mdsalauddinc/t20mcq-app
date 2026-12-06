@@ -37,22 +37,46 @@ jobs:
       - name: Grant execute permission for Gradle
         run: chmod +x android/gradlew
 
-      - name: Build Release APK
+      - name: Build Release APK (ARM64 + ARMv7)
         working-directory: android
-        run: ./gradlew assembleRelease --no-daemon
+        run: ./gradlew assembleRelease --no-daemon -PreactNativeArchitectures=arm64-v8a,armeabi-v7a
+
+      - name: Sign & Verify APK with Release Keystore (v1/v2/v3)
+        run: |
+          BUILD_TOOLS=$(ls -d "$ANDROID_HOME/build-tools/"* | sort -V | tail -n 1)
+          keytool -genkeypair -v \
+            -keystore release.keystore \
+            -alias t20mcq \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -storepass t20mcq123 -keypass t20mcq123 \
+            -dname "CN=T20MCQ, O=T20MCQ, C=BD"
+          "$BUILD_TOOLS/zipalign" -f -p 4 \
+            android/app/build/outputs/apk/release/app-release.apk \
+            T20MCQ-aligned.apk
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks release.keystore \
+            --ks-pass pass:t20mcq123 \
+            --key-pass pass:t20mcq123 \
+            --ks-key-alias t20mcq \
+            --v1-signing-enabled true \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            --out app-release.apk \
+            T20MCQ-aligned.apk
+          "$BUILD_TOOLS/apksigner" verify --verbose app-release.apk
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: T20MCQ-Android-APK
-          path: android/app/build/outputs/apk/release/app-release.apk
+          path: app-release.apk
 
       - name: Create GitHub Release with APK
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v1.0.${{ github.run_number }}
           name: T20MCQ Android v1.0.${{ github.run_number }}
-          files: android/app/build/outputs/apk/release/app-release.apk
+          files: app-release.apk
           body: |
-            Direct installable Android APK for T20MCQ (Offline-Ready).
+            Signed & verified Android APK for T20MCQ Offline (arm64-v8a + armeabi-v7a).
             Download `app-release.apk` below and open it on your Android phone to install.

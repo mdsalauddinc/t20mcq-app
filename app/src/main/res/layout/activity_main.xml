@@ -1,41 +1,44 @@
 <?xml version="1.0" encoding="utf-8"?>
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:id="@+id/rootContainer"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:orientation="vertical"
-    android:background="#FFFFFF">
+    android:background="#123C69">
 
-    <!-- Subtle Offline Status Banner (hidden when online) -->
+    <!-- Status / Offline Sync Strip (always cleanly BELOW system status bar) -->
     <LinearLayout
-        android:id="@+id/offlineBanner"
+        android:id="@+id/statusBanner"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:background="#D97706"
-        android:paddingHorizontal="12dp"
-        android:paddingVertical="6dp"
+        android:background="#123C69"
+        android:paddingHorizontal="14dp"
+        android:paddingVertical="7dp"
         android:gravity="center_vertical"
         android:visibility="gone"
         android:orientation="horizontal">
 
         <TextView
-            android:id="@+id/offlineBannerText"
+            android:id="@+id/statusBannerText"
             android:layout_width="0dp"
             android:layout_height="wrap_content"
             android:layout_weight="1"
-            android:text="Offline Mode — Cached MCQ, Q-Bank &amp; Notes active"
+            android:text="Syncing offline library..."
             android:textColor="#FFFFFF"
             android:textSize="12sp"
             android:textStyle="bold" />
 
         <TextView
-            android:id="@+id/offlineRetryBtn"
+            android:id="@+id/statusBannerAction"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:text="Retry"
             android:textColor="#FEF08A"
             android:textSize="12sp"
             android:textStyle="bold"
-            android:paddingHorizontal="8dp" />
+            android:paddingHorizontal="8dp"
+            android:visibility="gone" />
     </LinearLayout>
 
     <ProgressBar
@@ -44,19 +47,31 @@
         android:layout_width="match_parent"
         android:layout_height="3dp"
         android:max="100"
-        android:progressTint="#123C69"
+        android:progressTint="#38BDF8"
+        android:background="#FFFFFF"
         android:visibility="gone" />
 
     <androidx.swiperefreshlayout.widget.SwipeRefreshLayout
         android:id="@+id/swipeRefresh"
         android:layout_width="match_parent"
         android:layout_height="0dp"
-        android:layout_weight="1">
+        android:layout_weight="1"
+        android:background="#FFFFFF">
 
         <WebView
             android:id="@+id/webView"
             android:layout_width="match_parent"
             android:layout_height="match_parent" />
     </androidx.swiperefreshlayout.widget.SwipeRefreshLayout>
+
+    <com.google.android.material.bottomnavigation.BottomNavigationView
+        android:id="@+id/bottomNav"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:background="#FFFFFF"
+        app:itemIconTint="@color/bottom_nav_tint"
+        app:itemTextColor="@color/bottom_nav_tint"
+        app:labelVisibilityMode="labeled"
+        app:menu="@menu/bottom_nav_menu" />
 
 </LinearLayout>

@@ -16,6 +16,8 @@ import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.PermissionRequest
+import android.webkit.ServiceWorkerClient
+import android.webkit.ServiceWorkerController
 import android.webkit.URLUtil
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
@@ -34,21 +36,31 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
+import com.google.android.material.bottomnavigation.BottomNavigationView
 import java.io.File
 
 class MainActivity : AppCompatActivity() {
 
+    private lateinit var rootContainer: LinearLayout
     private lateinit var webView: WebView
     private lateinit var swipeRefresh: SwipeRefreshLayout
     private lateinit var progressBar: ProgressBar
-    private lateinit var offlineBanner: LinearLayout
-    private lateinit var offlineRetryBtn: TextView
+    private lateinit var statusBanner: LinearLayout
+    private lateinit var statusBannerText: TextView
+    private lateinit var statusBannerAction: TextView
+    private lateinit var bottomNav: BottomNavigationView
     private lateinit var cacheManager: OfflineCacheManager
 
     private var fileUploadCallback: ValueCallback<Array<Uri>>? = null
     private var cameraImageUri: Uri? = null
     private var pendingPermissionRequest: PermissionRequest? = null
+    private var isSyncingNow = false
+    private var suppressNavSelection = false
 
     private val homeUrl = "https://t20mcq.com/"
     private val chromeMobileUserAgent =
@@ -94,31 +106,80 @@ class MainActivity : AppCompatActivity() {
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        WindowCompat.setDecorFitsSystemWindows(window, false)
         setContentView(R.layout.activity_main)
 
+        WindowInsetsControllerCompat(window, window.decorView).isAppearanceLightStatusBars = false
+
+        rootContainer = findViewById(R.id.rootContainer)
         webView = findViewById(R.id.webView)
         swipeRefresh = findViewById(R.id.swipeRefresh)
         progressBar = findViewById(R.id.progressBar)
-        offlineBanner = findViewById(R.id.offlineBanner)
-        offlineRetryBtn = findViewById(R.id.offlineRetryBtn)
+        statusBanner = findViewById(R.id.statusBanner)
+        statusBannerText = findViewById(R.id.statusBannerText)
+        statusBannerAction = findViewById(R.id.statusBannerAction)
+        bottomNav = findViewById(R.id.bottomNav)
         cacheManager = OfflineCacheManager(this)
 
+        applySystemBarInsets()
+        disableWebsiteServiceWorker()
         configureCookies()
         configureWebView()
         configureSwipeRefresh()
+        configureBottomNav()
         configureBackNavigation()
 
-        offlineRetryBtn.setOnClickListener {
-            updateOfflineBanner()
+        statusBannerAction.setOnClickListener {
+            updateStatusBanner()
             webView.reload()
+            triggerBackgroundSync(forceRefresh = false)
         }
 
         val initialUrl = intent?.dataString?.takeIf { it.startsWith("https://t20mcq.com") } ?: homeUrl
-        updateOfflineBanner()
+        updateStatusBanner()
         webView.loadUrl(initialUrl)
 
-        if (cacheManager.isOnline()) {
-            cacheManager.prefetchCorePages()
+        triggerBackgroundSync(forceRefresh = false)
+    }
+
+    /**
+     * Fixes Android 15 edge-to-edge overlap so top banner/header NEVER overlaps
+     * clock, Wi-Fi, or battery icons and bottom nav sits above gesture bar.
+     */
+    private fun applySystemBarInsets() {
+        ViewCompat.setOnApplyWindowInsetsListener(rootContainer) { view, insets ->
+            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            insets
+        }
+    }
+
+    /**
+     * Intercepts any lingering Service Worker requests from t20mcq.com/sw.js so
+     * the website's manual "Save for offline" page NEVER hijacks our native cache.
+     */
+    private fun disableWebsiteServiceWorker() {
+        try {
+            val swController = ServiceWorkerController.getInstance()
+            swController.setServiceWorkerClient(object : ServiceWorkerClient() {
+                override fun shouldInterceptRequest(request: WebResourceRequest): WebResourceResponse? {
+                    val url = request.url.toString()
+                    if (url.endsWith("/sw.js")) {
+                        return cacheManager.buildUnregisterSwResponse()
+                    }
+                    if (!cacheManager.isOnline()) {
+                        if (cacheManager.requiresInternetOnly(url)) {
+                            return cacheManager.buildOfflineNoticeResponse(
+                                "ইন্টারনেট সংযোগ প্রয়োজন",
+                                "Live Exams এবং Course Purchase (bKash/Nagad)-এর জন্য ইন্টারনেট চালু করুন।"
+                            )
+                        }
+                        return cacheManager.getCachedResponse(url)
+                    }
+                    return null
+                }
+            })
+        } catch (_: Exception) {
         }
     }
 
@@ -126,6 +187,48 @@ class MainActivity : AppCompatActivity() {
         val cookieManager = CookieManager.getInstance()
         cookieManager.setAcceptCookie(true)
         cookieManager.setAcceptThirdPartyCookies(webView, true)
+    }
+
+    private fun configureBottomNav() {
+        bottomNav.setOnItemSelectedListener { item ->
+            if (suppressNavSelection) return@setOnItemSelectedListener true
+            val targetUrl = when (item.itemId) {
+                R.id.nav_home -> "https://t20mcq.com/"
+                R.id.nav_mcq -> "https://t20mcq.com/mcq"
+                R.id.nav_qbank -> "https://t20mcq.com/question-bank"
+                R.id.nav_notes -> "https://t20mcq.com/notes"
+                R.id.nav_exams -> "https://t20mcq.com/live-exam"
+                else -> "https://t20mcq.com/"
+            }
+            webView.loadUrl(targetUrl)
+            true
+        }
+    }
+
+    private fun syncBottomNavSelection(url: String) {
+        val path = runCatching { Uri.parse(url).path ?: "/" }.getOrDefault("/")
+        val itemId = when {
+            path.startsWith("/mcq") -> R.id.nav_mcq
+            path.startsWith("/question-bank") -> R.id.nav_qbank
+            path.startsWith("/notes") -> R.id.nav_notes
+            path.startsWith("/live-exam") || path.startsWith("/model-test") -> R.id.nav_exams
+            else -> R.id.nav_home
+        }
+        if (bottomNav.selectedItemId != itemId) {
+            suppressNavSelection = true
+            bottomNav.selectedItemId = itemId
+            suppressNavSelection = false
+        }
+    }
+
+    private fun triggerBackgroundSync(forceRefresh: Boolean) {
+        if (!cacheManager.isOnline()) return
+        cacheManager.startAutomaticOfflineSync(forceRefresh = forceRefresh) { saved, syncing ->
+            runOnUiThread {
+                isSyncingNow = syncing
+                updateStatusBanner(savedCountOverride = saved)
+            }
+        }
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -158,20 +261,18 @@ class MainActivity : AppCompatActivity() {
 
         webView.setDownloadListener { url, userAgent, contentDisposition, mimetype, _ ->
             try {
+                val fileName = URLUtil.guessFileName(url, contentDisposition, mimetype)
                 val request = DownloadManager.Request(Uri.parse(url)).apply {
                     setMimeType(mimetype)
                     addRequestHeader("Cookie", CookieManager.getInstance().getCookie(url))
                     addRequestHeader("User-Agent", userAgent)
-                    setTitle(URLUtil.guessFileName(url, contentDisposition, mimetype))
+                    setTitle(fileName)
                     setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-                    setDestinationInExternalPublicDir(
-                        Environment.DIRECTORY_DOWNLOADS,
-                        URLUtil.guessFileName(url, contentDisposition, mimetype)
-                    )
+                    setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName)
                 }
                 val dm = getSystemService(DOWNLOAD_SERVICE) as DownloadManager
                 dm.enqueue(request)
-                Toast.makeText(this, "Downloading file...", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "Downloading $fileName...", Toast.LENGTH_SHORT).show()
             } catch (_: Exception) {
                 startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
             }
@@ -186,7 +287,6 @@ class MainActivity : AppCompatActivity() {
                 val url = uri.toString()
                 val scheme = uri.scheme?.lowercase() ?: ""
 
-                // External schemes (WhatsApp, Phone, Email, Intent)
                 if (scheme != "http" && scheme != "https") {
                     openExternalUri(uri)
                     return true
@@ -198,7 +298,12 @@ class MainActivity : AppCompatActivity() {
                     return true
                 }
 
-                // If offline and user taps Live Exam start or Course Purchase, show clean offline notice
+                // Never allow navigation to website's manual /offline page
+                if (uri.path == "/offline") {
+                    view.loadUrl(homeUrl)
+                    return true
+                }
+
                 if (!cacheManager.isOnline() && cacheManager.requiresInternetOnly(url)) {
                     val notice = cacheManager.buildOfflineNoticeResponse(
                         "ইন্টারনেট সংযোগ প্রয়োজন",
@@ -218,14 +323,22 @@ class MainActivity : AppCompatActivity() {
                 val url = request.url.toString()
                 if (request.method != "GET") return null
 
+                // Completely block website's manual Save-for-Offline Service Worker & script
+                val path = request.url.path?.lowercase() ?: ""
+                if (path == "/sw.js") {
+                    return cacheManager.buildUnregisterSwResponse()
+                }
+                if (path.endsWith("/offline.js")) {
+                    return cacheManager.buildEmptyJsResponse()
+                }
+
                 if (cacheManager.isOnline()) {
                     if (cacheManager.isT20McqHost(request.url.host)) {
-                        cacheManager.cacheInBackground(url)
+                        cacheManager.cacheSingleInBackground(url)
                     }
                     return null
                 }
 
-                // Offline handling
                 if (cacheManager.requiresInternetOnly(url)) {
                     return cacheManager.buildOfflineNoticeResponse(
                         "ইন্টারনেট সংযোগ প্রয়োজন",
@@ -241,9 +354,40 @@ class MainActivity : AppCompatActivity() {
                 swipeRefresh.isRefreshing = false
                 progressBar.visibility = View.GONE
                 CookieManager.getInstance().flush()
-                updateOfflineBanner()
+                syncBottomNavSelection(url)
+                updateStatusBanner()
+
+                // Unregister any old website SW & hide manual "Save for offline" buttons
+                view.evaluateJavascript(
+                    """
+                    (function() {
+                      if ('serviceWorker' in navigator) {
+                        navigator.serviceWorker.getRegistrations().then(function(regs) {
+                          regs.forEach(function(r) { r.unregister(); });
+                        });
+                      }
+                      if ('caches' in window) {
+                        caches.keys().then(function(keys) {
+                          keys.forEach(function(k) { caches.delete(k); });
+                        });
+                      }
+                      document.querySelectorAll('button, a').forEach(function(el) {
+                        var t = (el.innerText || '').trim().toLowerCase();
+                        if (t === 'save for offline' || t === 'saved offline' || t.indexOf('save for offline') !== -1) {
+                          el.style.display = 'none';
+                        }
+                      });
+                    })();
+                    """.trimIndent(),
+                    null
+                )
+
                 if (cacheManager.isOnline() && cacheManager.isT20McqHost(Uri.parse(url).host)) {
-                    cacheManager.cacheInBackground(url)
+                    cacheManager.cacheSingleInBackground(url)
+                    // After login/dashboard visit, re-sync with authenticated cookies to cache unlocked courses
+                    if (url.contains("/dashboard") || url.contains("/auth/google/callback")) {
+                        triggerBackgroundSync(forceRefresh = true)
+                    }
                 }
             }
 
@@ -262,14 +406,14 @@ class MainActivity : AppCompatActivity() {
                     view.loadDataWithBaseURL(url, html, "text/html", "UTF-8", null)
                 } else {
                     val notice = cacheManager.buildOfflineNoticeResponse(
-                        "এই পেজটি এখনো অফলাইনে সেভ হয়নি",
-                        "একবার ইন্টারনেট অন করে পেজটি ওপেন করলে স্বয়ংক্রিয়ভাবে অফলাইনে সেভ হয়ে যাবে।"
+                        "অফলাইন সিঙ্ক চলমান বা অসম্পূর্ণ",
+                        "এই পেজটি এখনো ফোনে ডাউনলোড হয়নি। একবার ইন্টারনেট অন রাখলে অ্যাপটি স্বয়ংক্রিয়ভাবে সব MCQ, Question Bank ও Notes ব্যাকগ্রাউন্ডে সেভ করে নেবে।"
                     )
                     view.loadDataWithBaseURL(url, notice.data.readBytes().toString(Charsets.UTF_8), "text/html", "UTF-8", null)
                 }
                 swipeRefresh.isRefreshing = false
                 progressBar.visibility = View.GONE
-                updateOfflineBanner()
+                updateStatusBanner()
             }
         }
 
@@ -323,7 +467,6 @@ class MainActivity : AppCompatActivity() {
                 return true
             }
 
-            // Handles Google / Facebook OAuth popups cleanly inside the same cookie jar
             override fun onCreateWindow(
                 view: WebView,
                 isDialog: Boolean,
@@ -349,6 +492,7 @@ class MainActivity : AppCompatActivity() {
                         if (url.startsWith("https://t20mcq.com")) {
                             dialog.dismiss()
                             webView.loadUrl(url)
+                            triggerBackgroundSync(forceRefresh = true)
                         }
                     }
                 }
@@ -370,13 +514,9 @@ class MainActivity : AppCompatActivity() {
     private fun configureSwipeRefresh() {
         swipeRefresh.setColorSchemeColors(0xFF123C69.toInt())
         swipeRefresh.setOnRefreshListener {
-            updateOfflineBanner()
-            webView.settings.cacheMode = if (cacheManager.isOnline()) {
-                WebSettings.LOAD_DEFAULT
-            } else {
-                WebSettings.LOAD_CACHE_ELSE_NETWORK
-            }
+            updateStatusBanner()
             webView.reload()
+            triggerBackgroundSync(forceRefresh = false)
         }
     }
 
@@ -392,13 +532,28 @@ class MainActivity : AppCompatActivity() {
         })
     }
 
-    private fun updateOfflineBanner() {
+    private fun updateStatusBanner(savedCountOverride: Int? = null) {
         val online = cacheManager.isOnline()
-        offlineBanner.visibility = if (online) View.GONE else View.VISIBLE
+        val saved = savedCountOverride ?: cacheManager.getSavedPagesCount()
+
         webView.settings.cacheMode = if (online) {
             WebSettings.LOAD_DEFAULT
         } else {
             WebSettings.LOAD_CACHE_ELSE_NETWORK
+        }
+
+        if (!online) {
+            statusBanner.visibility = View.VISIBLE
+            statusBanner.setBackgroundColor(0xFFD97706.toInt())
+            statusBannerText.text = "Offline Mode · $saved pages ready offline"
+            statusBannerAction.visibility = View.VISIBLE
+        } else if (isSyncingNow) {
+            statusBanner.visibility = View.VISIBLE
+            statusBanner.setBackgroundColor(0xFF123C69.toInt())
+            statusBannerText.text = "Auto-syncing offline library ($saved pages saved)..."
+            statusBannerAction.visibility = View.GONE
+        } else {
+            statusBanner.visibility = View.GONE
         }
     }
 

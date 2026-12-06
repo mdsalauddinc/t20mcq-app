@@ -8,16 +8,36 @@ import android.webkit.WebResourceResponse
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.net.HttpURLConnection
+import java.net.URI
 import java.net.URL
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 class OfflineCacheManager(private val context: Context) {
 
-    private val cacheDir = File(context.filesDir, "t20mcq_offline_cache").apply { mkdirs() }
-    private val executor = Executors.newFixedThreadPool(3)
+    private val cacheDir = File(context.filesDir, "t20mcq_offline_v2").apply { mkdirs() }
+    private val singleExecutor = Executors.newFixedThreadPool(3)
+    private val crawlExecutor = Executors.newFixedThreadPool(4)
+
     private val inFlight = ConcurrentHashMap.newKeySet<String>()
+    private val crawledUrls = ConcurrentHashMap.newKeySet<String>()
+    private val crawlRunning = AtomicBoolean(false)
+    private val savedPagesCount = AtomicInteger(countCachedHtmlFiles())
+
+    private val chromeMobileUA =
+        "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+
+    private fun countCachedHtmlFiles(): Int {
+        return cacheDir.listFiles { f -> f.name.endsWith(".mime") }
+            ?.count { runCatching { it.readText().contains("text/html") }.getOrDefault(false) }
+            ?: 0
+    }
+
+    fun getSavedPagesCount(): Int = savedPagesCount.get()
 
     fun isOnline(): Boolean {
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
@@ -31,14 +51,43 @@ class OfflineCacheManager(private val context: Context) {
         return host == "t20mcq.com" || host == "www.t20mcq.com"
     }
 
+    /**
+     * Block the website's own /sw.js and /asset/js/offline/offline.js so it NEVER
+     * hijacks offline pages with "This page isn't saved for offline reading".
+     */
+    fun isWebsiteManualOfflineScript(url: String): Boolean {
+        val path = runCatching { URL(url).path.lowercase() }.getOrDefault("")
+        return path == "/sw.js" || path.endsWith("/offline.js") || path == "/offline"
+    }
+
+    fun buildUnregisterSwResponse(): WebResourceResponse {
+        val js = """
+            self.addEventListener('install', function() { self.skipWaiting(); });
+            self.addEventListener('activate', function(e) {
+                e.waitUntil(
+                    caches.keys().then(function(names) {
+                        return Promise.all(names.map(function(n) { return caches.delete(n); }));
+                    }).then(function() { return self.registration.unregister(); })
+                );
+            });
+        """.trimIndent()
+        return WebResourceResponse("application/javascript", "UTF-8", ByteArrayInputStream(js.toByteArray(Charsets.UTF_8)))
+    }
+
+    fun buildEmptyJsResponse(): WebResourceResponse {
+        return WebResourceResponse("application/javascript", "UTF-8", ByteArrayInputStream("/* native offline active */".toByteArray(Charsets.UTF_8)))
+    }
+
     fun requiresInternetOnly(url: String): Boolean {
         val lower = url.lowercase()
-        return lower.contains("/live-exam/") && (lower.contains("/start") || lower.contains("/submit") || lower.contains("/retake")) ||
+        return (lower.contains("/live-exam/") && (lower.contains("/start") || lower.contains("/submit") || lower.contains("/retake"))) ||
             lower.contains("/bkash") ||
             lower.contains("/nagad") ||
             lower.contains("/checkout") ||
             lower.contains("/payment") ||
-            lower.contains("/course/") && lower.contains("/enroll")
+            (lower.contains("/course/") && lower.contains("/enroll")) ||
+            lower.contains("/self-test/generate") ||
+            lower.contains("/ai/explain")
     }
 
     fun shouldCacheUrl(url: String): Boolean {
@@ -46,107 +95,233 @@ class OfflineCacheManager(private val context: Context) {
         if (!lower.startsWith("https://t20mcq.com") && !lower.startsWith("https://www.t20mcq.com")) {
             return false
         }
+        if (isWebsiteManualOfflineScript(lower)) return false
         if (requiresInternetOnly(lower)) return false
-        if (lower.contains("/admin") || lower.contains("/logout") || lower.contains("/auth/")) {
+        if (lower.contains("/admin") || lower.contains("/logout") || lower.contains("/auth/") || lower.contains("/user/login") || lower.contains("/user/register")) {
             return false
         }
         return true
     }
 
-    fun cacheInBackground(url: String) {
+    fun cacheSingleInBackground(url: String) {
         if (!shouldCacheUrl(url)) return
-        if (!inFlight.add(url)) return
+        val normalized = normalizeUrl(url)
+        if (!inFlight.add(normalized)) return
 
-        executor.execute {
+        singleExecutor.execute {
             try {
-                fetchAndSave(url, followAssets = isHtmlPageUrl(url))
+                fetchAndSave(url, discoverSubResources = true)
             } catch (_: Exception) {
             } finally {
-                inFlight.remove(url)
+                inFlight.remove(normalized)
             }
         }
     }
 
-    fun prefetchCorePages() {
-        if (!isOnline()) return
-        val coreUrls = listOf(
-            "https://t20mcq.com/",
-            "https://t20mcq.com/mcq",
-            "https://t20mcq.com/question-bank",
-            "https://t20mcq.com/notes",
-            "https://t20mcq.com/omr-sheets",
-            "https://t20mcq.com/live-exam",
-            "https://t20mcq.com/blog"
-        )
-        coreUrls.forEach { cacheInBackground(it) }
+    /**
+     * Deep automatic background sync: crawls Categories -> Subjects -> Chapters (MCQ),
+     * Question Bank units & papers, Notes, OMR Sheets, and Blog pages automatically
+     * without requiring the user to press "Save for offline" anywhere.
+     */
+    fun startAutomaticOfflineSync(
+        forceRefresh: Boolean = false,
+        onProgress: (saved: Int, syncing: Boolean) -> Unit
+    ) {
+        if (!isOnline()) {
+            onProgress(savedPagesCount.get(), false)
+            return
+        }
+        if (!crawlRunning.compareAndSet(false, true)) return
+
+        if (forceRefresh) {
+            crawledUrls.clear()
+        }
+
+        crawlExecutor.execute {
+            val queue = ConcurrentLinkedQueue<String>()
+            val seeds = listOf(
+                "https://t20mcq.com/",
+                "https://t20mcq.com/mcq",
+                "https://t20mcq.com/question-bank",
+                "https://t20mcq.com/notes",
+                "https://t20mcq.com/omr-sheets",
+                "https://t20mcq.com/live-exam",
+                "https://t20mcq.com/blog"
+            )
+            seeds.forEach {
+                val n = normalizeUrl(it)
+                if (crawledUrls.add(n)) queue.add(it)
+            }
+
+            val maxPagesPerSession = 220
+            var processed = 0
+
+            try {
+                onProgress(savedPagesCount.get(), true)
+
+                while (processed < maxPagesPerSession && isOnline()) {
+                    val url = queue.poll() ?: break
+                    processed++
+
+                    val links = try {
+                        fetchAndSave(url, discoverSubResources = true)
+                    } catch (_: Exception) {
+                        emptyList()
+                    }
+
+                    for (nextUrl in links) {
+                        if (isCrawlableStudyPage(nextUrl)) {
+                            val norm = normalizeUrl(nextUrl)
+                            if (crawledUrls.add(norm)) {
+                                queue.add(nextUrl)
+                            }
+                        }
+                    }
+
+                    if (processed % 3 == 0) {
+                        onProgress(savedPagesCount.get(), true)
+                    }
+                }
+            } finally {
+                crawlRunning.set(false)
+                onProgress(savedPagesCount.get(), false)
+            }
+        }
     }
 
-    private fun isHtmlPageUrl(url: String): Boolean {
-        val path = URL(url).path.lowercase()
-        return !path.endsWith(".css") && !path.endsWith(".js") && !path.endsWith(".png") &&
-            !path.endsWith(".jpg") && !path.endsWith(".jpeg") && !path.endsWith(".svg") &&
-            !path.endsWith(".webp") && !path.endsWith(".woff2") && !path.endsWith(".pdf")
+    private fun isCrawlableStudyPage(url: String): Boolean {
+        if (!shouldCacheUrl(url)) return false
+        val path = runCatching { URL(url).path.lowercase() }.getOrDefault("")
+        if (path.endsWith(".pdf") || path.endsWith(".jpg") || path.endsWith(".png") ||
+            path.endsWith(".jpeg") || path.endsWith(".webp") || path.endsWith(".svg") ||
+            path.endsWith(".css") || path.endsWith(".js")
+        ) {
+            return false
+        }
+        return path.startsWith("/mcq") ||
+            path.startsWith("/question-bank") ||
+            path.startsWith("/notes") ||
+            path.startsWith("/omr-sheets") ||
+            path.startsWith("/blog")
     }
 
-    private fun fetchAndSave(urlStr: String, followAssets: Boolean) {
+    private fun fetchAndSave(urlStr: String, discoverSubResources: Boolean): List<String> {
         val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
-            connectTimeout = 10000
+            connectTimeout = 9000
             readTimeout = 12000
             instanceFollowRedirects = true
-            setRequestProperty(
-                "User-Agent",
-                "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
-            )
+            setRequestProperty("User-Agent", chromeMobileUA)
             val cookie = CookieManager.getInstance().getCookie(urlStr)
             if (!cookie.isNullOrBlank()) {
                 setRequestProperty("Cookie", cookie)
             }
         }
 
+        val discoveredPageLinks = mutableListOf<String>()
+
         try {
-            if (conn.responseCode !in 200..299) return
+            if (conn.responseCode !in 200..299) return emptyList()
             val bytes = conn.inputStream.readBytes()
-            if (bytes.isEmpty()) return
+            if (bytes.isEmpty()) return emptyList()
 
             val contentType = conn.contentType ?: guessMimeType(urlStr)
             val mime = contentType.substringBefore(';').trim()
-            val key = sha256(normalizeUrl(urlStr))
+            val normKey = sha256(normalizeUrl(urlStr))
+            val pathOnlyKey = sha256(normalizePathOnly(urlStr))
 
-            File(cacheDir, "$key.dat").writeBytes(bytes)
-            File(cacheDir, "$key.mime").writeText(mime)
+            val existedBefore = File(cacheDir, "$normKey.dat").exists()
+            File(cacheDir, "$normKey.dat").writeBytes(bytes)
+            File(cacheDir, "$normKey.mime").writeText(mime)
 
-            if (followAssets && mime.contains("text/html")) {
+            // Also save a path-only fallback copy when no query string or page=1
+            if (!urlStr.contains("?page=") || urlStr.contains("page=1")) {
+                if (pathOnlyKey != normKey && !File(cacheDir, "$pathOnlyKey.dat").exists()) {
+                    File(cacheDir, "$pathOnlyKey.dat").writeBytes(bytes)
+                    File(cacheDir, "$pathOnlyKey.mime").writeText(mime)
+                }
+            }
+
+            if (!existedBefore && mime.contains("text/html")) {
+                savedPagesCount.incrementAndGet()
+            }
+
+            if (discoverSubResources && mime.contains("text/html")) {
                 val html = String(bytes, Charsets.UTF_8)
-                extractAssetUrls(html).forEach { assetUrl ->
-                    if (!File(cacheDir, "${sha256(normalizeUrl(assetUrl))}.dat").exists()) {
-                        cacheInBackground(assetUrl)
+
+                // Cache CSS, JS, and essential same-origin assets immediately
+                extractAssets(html, urlStr).forEach { assetUrl ->
+                    val assetKey = sha256(normalizeUrl(assetUrl))
+                    if (!File(cacheDir, "$assetKey.dat").exists()) {
+                        cacheSingleInBackground(assetUrl)
                     }
                 }
+
+                // Collect links to Categories, Subjects, Chapters, Question Banks, Notes
+                discoveredPageLinks.addAll(extractStudyLinks(html, urlStr))
             }
         } finally {
             conn.disconnect()
         }
+
+        return discoveredPageLinks
     }
 
-    private fun extractAssetUrls(html: String): List<String> {
-        val regex = Regex("""(?:href|src)=["'](https://(?:www\.)?t20mcq\.com/build/assets/[^"']+|/build/assets/[^"']+)["']""")
-        return regex.findAll(html)
-            .map { match ->
-                val raw = match.groupValues[1]
-                if (raw.startsWith("/")) "https://t20mcq.com$raw" else raw
+    private fun extractAssets(html: String, baseUrl: String): List<String> {
+        val regex = Regex("""(?:href|src)=["']([^"'#]+(?:\.css|\.js|\.png|\.jpg|\.jpeg|\.svg|\.webp|\.woff2)(?:\?[^"']*)?)["']""", RegexOption.IGNORE_CASE)
+        val out = LinkedHashSet<String>()
+        for (m in regex.findAll(html)) {
+            val resolved = resolveUrl(baseUrl, m.groupValues[1]) ?: continue
+            if (resolved.startsWith("https://t20mcq.com") || resolved.startsWith("https://www.t20mcq.com")) {
+                if (!isWebsiteManualOfflineScript(resolved)) {
+                    out.add(resolved)
+                }
             }
-            .distinct()
-            .take(15)
-            .toList()
+            if (out.size >= 25) break
+        }
+        return out.toList()
+    }
+
+    private fun extractStudyLinks(html: String, baseUrl: String): List<String> {
+        val regex = Regex("""href=["']([^"'#]+)["']""", RegexOption.IGNORE_CASE)
+        val out = LinkedHashSet<String>()
+        for (m in regex.findAll(html)) {
+            val raw = m.groupValues[1].trim()
+            if (raw.isEmpty() || raw.startsWith("javascript:") || raw.startsWith("mailto:") || raw.startsWith("tel:")) continue
+            val resolved = resolveUrl(baseUrl, raw) ?: continue
+            if (isCrawlableStudyPage(resolved)) {
+                out.add(resolved)
+            }
+        }
+        return out.toList()
+    }
+
+    private fun resolveUrl(baseUrl: String, relative: String): String? {
+        return try {
+            val resolved = URI(baseUrl).resolve(relative.replace(" ", "%20")).toString()
+            resolved.substringBefore('#')
+        } catch (_: Exception) {
+            null
+        }
     }
 
     fun getCachedResponse(urlStr: String): WebResourceResponse? {
-        val key = sha256(normalizeUrl(urlStr))
-        val dataFile = File(cacheDir, "$key.dat")
-        val mimeFile = File(cacheDir, "$key.mime")
-        if (!dataFile.exists()) return null
+        val exactKey = sha256(normalizeUrl(urlStr))
+        val exactFile = File(cacheDir, "$exactKey.dat")
+        if (exactFile.exists()) {
+            return responseFromFile(exactFile, File(cacheDir, "$exactKey.mime"), urlStr)
+        }
 
+        val pathKey = sha256(normalizePathOnly(urlStr))
+        val pathFile = File(cacheDir, "$pathKey.dat")
+        if (pathFile.exists()) {
+            return responseFromFile(pathFile, File(cacheDir, "$pathKey.mime"), urlStr)
+        }
+
+        return null
+    }
+
+    private fun responseFromFile(dataFile: File, mimeFile: File, urlStr: String): WebResourceResponse {
         val mime = if (mimeFile.exists()) mimeFile.readText().trim() else guessMimeType(urlStr)
         val encoding = if (mime.startsWith("text/") || mime.contains("javascript") || mime.contains("json")) "UTF-8" else null
         return WebResourceResponse(mime, encoding, dataFile.inputStream())
@@ -160,11 +335,11 @@ class OfflineCacheManager(private val context: Context) {
               <meta charset="utf-8" />
               <meta name="viewport" content="width=device-width, initial-scale=1.0" />
               <style>
-                body { font-family: system-ui, -apple-system, sans-serif; background: #F1F5F9; margin: 0; padding: 24px; display: flex; min-height: 90vh; align-items: center; justify-content: center; }
-                .card { background: #FFF; border-radius: 16px; padding: 24px; max-width: 420px; width: 100%; box-shadow: 0 4px 20px rgba(0,0,0,0.08); text-align: center; }
-                .icon { font-size: 44px; margin-bottom: 12px; }
+                body { font-family: system-ui, -apple-system, sans-serif; background: #F1F5F9; margin: 0; padding: 24px; display: flex; min-height: 85vh; align-items: center; justify-content: center; }
+                .card { background: #FFF; border-radius: 16px; padding: 24px; max-width: 420px; width: 100%; box-shadow: 0 6px 24px rgba(15,23,42,0.08); text-align: center; }
+                .icon { font-size: 46px; margin-bottom: 12px; }
                 h2 { color: #123C69; margin: 0 0 10px; font-size: 20px; }
-                p { color: #475569; font-size: 14px; line-height: 1.6; margin: 0 0 20px; }
+                p { color: #475569; font-size: 14px; line-height: 1.65; margin: 0 0 20px; }
                 .btn { display: inline-block; background: #123C69; color: #FFF; padding: 12px 22px; border-radius: 10px; text-decoration: none; font-weight: 700; font-size: 14px; margin: 4px; border: none; }
                 .btn-sec { background: #E2E8F0; color: #0F172A; }
               </style>
@@ -175,7 +350,7 @@ class OfflineCacheManager(private val context: Context) {
                 <h2>$reasonTitle</h2>
                 <p>$reasonBody</p>
                 <button class="btn btn-sec" onclick="history.back()">← Back</button>
-                <button class="btn" onclick="location.reload()">Retry</button>
+                <button class="btn" onclick="location.href='https://t20mcq.com/mcq'">MCQ Practice</button>
               </div>
             </body>
             </html>
@@ -184,11 +359,17 @@ class OfflineCacheManager(private val context: Context) {
     }
 
     private fun normalizeUrl(url: String): String {
-        return url.substringBefore('#').trimEnd('/')
+        return url.substringBefore('#')
+            .replace("https://www.t20mcq.com", "https://t20mcq.com")
+            .trimEnd('/')
+    }
+
+    private fun normalizePathOnly(url: String): String {
+        return normalizeUrl(url).substringBefore('?').trimEnd('/')
     }
 
     private fun guessMimeType(url: String): String {
-        val lower = url.lowercase()
+        val lower = url.lowercase().substringBefore('?')
         return when {
             lower.endsWith(".css") -> "text/css"
             lower.endsWith(".js") -> "application/javascript"
@@ -196,6 +377,7 @@ class OfflineCacheManager(private val context: Context) {
             lower.endsWith(".jpg") || lower.endsWith(".jpeg") -> "image/jpeg"
             lower.endsWith(".svg") -> "image/svg+xml"
             lower.endsWith(".webp") -> "image/webp"
+            lower.endsWith(".woff2") -> "font/woff2"
             lower.endsWith(".json") -> "application/json"
             else -> "text/html"
         }

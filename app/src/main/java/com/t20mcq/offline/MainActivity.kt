@@ -41,7 +41,6 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
-import com.google.android.material.bottomnavigation.BottomNavigationView
 import java.io.File
 
 class MainActivity : AppCompatActivity() {
@@ -53,14 +52,12 @@ class MainActivity : AppCompatActivity() {
     private lateinit var statusBanner: LinearLayout
     private lateinit var statusBannerText: TextView
     private lateinit var statusBannerAction: TextView
-    private lateinit var bottomNav: BottomNavigationView
     private lateinit var cacheManager: OfflineCacheManager
 
     private var fileUploadCallback: ValueCallback<Array<Uri>>? = null
     private var cameraImageUri: Uri? = null
     private var pendingPermissionRequest: PermissionRequest? = null
     private var isSyncingNow = false
-    private var suppressNavSelection = false
 
     private val homeUrl = "https://t20mcq.com/"
     private val chromeMobileUserAgent =
@@ -118,7 +115,6 @@ class MainActivity : AppCompatActivity() {
         statusBanner = findViewById(R.id.statusBanner)
         statusBannerText = findViewById(R.id.statusBannerText)
         statusBannerAction = findViewById(R.id.statusBannerAction)
-        bottomNav = findViewById(R.id.bottomNav)
         cacheManager = OfflineCacheManager(this)
 
         applySystemBarInsets()
@@ -126,7 +122,6 @@ class MainActivity : AppCompatActivity() {
         configureCookies()
         configureWebView()
         configureSwipeRefresh()
-        configureBottomNav()
         configureBackNavigation()
 
         statusBannerAction.setOnClickListener {
@@ -187,38 +182,6 @@ class MainActivity : AppCompatActivity() {
         val cookieManager = CookieManager.getInstance()
         cookieManager.setAcceptCookie(true)
         cookieManager.setAcceptThirdPartyCookies(webView, true)
-    }
-
-    private fun configureBottomNav() {
-        bottomNav.setOnItemSelectedListener { item ->
-            if (suppressNavSelection) return@setOnItemSelectedListener true
-            val targetUrl = when (item.itemId) {
-                R.id.nav_home -> "https://t20mcq.com/"
-                R.id.nav_mcq -> "https://t20mcq.com/mcq"
-                R.id.nav_qbank -> "https://t20mcq.com/question-bank"
-                R.id.nav_notes -> "https://t20mcq.com/notes"
-                R.id.nav_exams -> "https://t20mcq.com/live-exam"
-                else -> "https://t20mcq.com/"
-            }
-            webView.loadUrl(targetUrl)
-            true
-        }
-    }
-
-    private fun syncBottomNavSelection(url: String) {
-        val path = runCatching { Uri.parse(url).path ?: "/" }.getOrDefault("/")
-        val itemId = when {
-            path.startsWith("/mcq") -> R.id.nav_mcq
-            path.startsWith("/question-bank") -> R.id.nav_qbank
-            path.startsWith("/notes") -> R.id.nav_notes
-            path.startsWith("/live-exam") || path.startsWith("/model-test") -> R.id.nav_exams
-            else -> R.id.nav_home
-        }
-        if (bottomNav.selectedItemId != itemId) {
-            suppressNavSelection = true
-            bottomNav.selectedItemId = itemId
-            suppressNavSelection = false
-        }
     }
 
     private fun triggerBackgroundSync(forceRefresh: Boolean) {
@@ -354,7 +317,6 @@ class MainActivity : AppCompatActivity() {
                 swipeRefresh.isRefreshing = false
                 progressBar.visibility = View.GONE
                 CookieManager.getInstance().flush()
-                syncBottomNavSelection(url)
                 updateStatusBanner()
 
                 // Unregister any old website SW & hide manual "Save for offline" buttons

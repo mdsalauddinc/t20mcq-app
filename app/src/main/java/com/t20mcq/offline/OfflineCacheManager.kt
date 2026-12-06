@@ -92,11 +92,12 @@ class OfflineCacheManager(private val context: Context) {
     fun isLiveExamAttendUrl(url: String): Boolean {
         val path = runCatching { URL(url).path.lowercase() }.getOrDefault("")
         if (!path.startsWith("/live-exam/")) return false
+        // Retake under Archives works 100% offline (retake, retake/start, result, merit-list).
+        // Only attending an active Live Exam requires internet.
+        if (path.endsWith("/retake") || path.endsWith("/retake/start")) return false
         return path.indexOf("/live-exam/", startIndex = 1) != -1 || // /live-exam/category/.../subject/.../live-exam/{slug}
             path.endsWith("/start") ||
             path.endsWith("/submit") ||
-            path.endsWith("/retake") ||
-            path.endsWith("/retake/start") ||
             path.endsWith("/omr/start")
     }
 
@@ -207,7 +208,7 @@ class OfflineCacheManager(private val context: Context) {
                 if (crawledUrls.add(n)) queue.add(it)
             }
 
-            val maxPagesPerSession = 450
+            val maxPagesPerSession = 600
             var processed = 0
 
             try {
@@ -270,6 +271,9 @@ class OfflineCacheManager(private val context: Context) {
             readTimeout = 12000
             instanceFollowRedirects = true
             setRequestProperty("User-Agent", chromeMobileUA)
+            if (urlStr.lowercase().endsWith("/retake/start")) {
+                setRequestProperty("Accept", "application/json")
+            }
             val cookie = CookieManager.getInstance().getCookie(urlStr)
             if (!cookie.isNullOrBlank()) {
                 setRequestProperty("Cookie", cookie)
@@ -285,6 +289,12 @@ class OfflineCacheManager(private val context: Context) {
 
             val contentType = conn.contentType ?: guessMimeType(urlStr)
             val mime = contentType.substringBefore(';').trim()
+
+            // Never cache an HTML login redirect as /retake/start JSON
+            if (urlStr.lowercase().endsWith("/retake/start") && !mime.contains("json")) {
+                return emptyList()
+            }
+
             val normKey = sha256(normalizeUrl(urlStr))
             val pathOnlyKey = sha256(normalizePathOnly(urlStr))
 
@@ -315,8 +325,32 @@ class OfflineCacheManager(private val context: Context) {
                     }
                 }
 
-                // Collect links to Categories, Subjects, Chapters, Question Banks, Notes
-                discoveredPageLinks.addAll(extractStudyLinks(html, urlStr))
+                // Collect links to Categories, Subjects, Chapters, Question Banks, Notes, and Archive exams
+                val studyLinks = extractStudyLinks(html, urlStr)
+                discoveredPageLinks.addAll(studyLinks)
+
+                // If this page links to or IS a /live-exam/{slug}/retake page, also auto-cache its
+                // /retake/start JSON + /result + /merit-list so Archive Retake works 100% offline!
+                val retakeSlugs = LinkedHashSet<String>()
+                val selfMatch = Regex("""^https://(?:www\.)?t20mcq\.com/live-exam/([^/?#]+)/retake$""", RegexOption.IGNORE_CASE)
+                    .find(normalizeUrl(urlStr))
+                if (selfMatch != null) retakeSlugs.add(selfMatch.groupValues[1])
+
+                val linkRegex = Regex("""^https://(?:www\.)?t20mcq\.com/live-exam/([^/?#]+)/(?:retake|result|merit-list)$""", RegexOption.IGNORE_CASE)
+                for (lnk in studyLinks) {
+                    val m = linkRegex.find(normalizeUrl(lnk))
+                    if (m != null) retakeSlugs.add(m.groupValues[1])
+                }
+
+                for (slug in retakeSlugs) {
+                    discoveredPageLinks.add("https://t20mcq.com/live-exam/$slug/result")
+                    discoveredPageLinks.add("https://t20mcq.com/live-exam/$slug/merit-list")
+                    discoveredPageLinks.add("https://t20mcq.com/live-exam/$slug/retake")
+                    val startJsonUrl = "https://t20mcq.com/live-exam/$slug/retake/start"
+                    if (!File(cacheDir, "${sha256(normalizeUrl(startJsonUrl))}.dat").exists()) {
+                        cacheSingleInBackground(startJsonUrl)
+                    }
+                }
             }
         } finally {
             conn.disconnect()

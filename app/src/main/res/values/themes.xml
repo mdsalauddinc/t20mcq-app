@@ -1,0 +1,8 @@
+<resources>
+    <style name="Theme.T20MCQ" parent="Theme.Material3.DayNight.NoActionBar">
+        <item name="colorPrimary">#123C69</item>
+        <item name="colorPrimaryDark">#0B2545</item>
+        <item name="android:statusBarColor">#123C69</item>
+        <item name="android:navigationBarColor">#FFFFFF</item>
+    </style>
+</resources>

@@ -164,10 +164,7 @@ class MainActivity : AppCompatActivity() {
                     }
                     if (!cacheManager.isOnline()) {
                         if (cacheManager.requiresInternetOnly(url)) {
-                            return cacheManager.buildOfflineNoticeResponse(
-                                "ইন্টারনেট সংযোগ প্রয়োজন",
-                                "Live Exams এবং Course Purchase (bKash/Nagad)-এর জন্য ইন্টারনেট চালু করুন।"
-                            )
+                            return cacheManager.buildOfflineNoticeForUrl(url)
                         }
                         return cacheManager.getCachedResponse(url)
                     }
@@ -268,10 +265,7 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 if (!cacheManager.isOnline() && cacheManager.requiresInternetOnly(url)) {
-                    val notice = cacheManager.buildOfflineNoticeResponse(
-                        "ইন্টারনেট সংযোগ প্রয়োজন",
-                        "Live Exams এবং Course Purchase (bKash/Nagad)-এর জন্য ইন্টারনেট চালু করুন। বাকি MCQ, Question Bank ও Notes আপনি অফলাইনেই পড়তে পারবেন!"
-                    )
+                    val notice = cacheManager.buildOfflineNoticeForUrl(url)
                     view.loadDataWithBaseURL(url, notice.data.readBytes().toString(Charsets.UTF_8), "text/html", "UTF-8", null)
                     return true
                 }
@@ -303,10 +297,7 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 if (cacheManager.requiresInternetOnly(url)) {
-                    return cacheManager.buildOfflineNoticeResponse(
-                        "ইন্টারনেট সংযোগ প্রয়োজন",
-                        "Live Exams এবং Course Purchase (bKash/Nagad)-এর জন্য ইন্টারনেট চালু করুন। বাকি MCQ, Question Bank ও Notes আপনি অফলাইনেই পড়তে পারবেন!"
-                    )
+                    return cacheManager.buildOfflineNoticeForUrl(url)
                 }
 
                 return cacheManager.getCachedResponse(url)

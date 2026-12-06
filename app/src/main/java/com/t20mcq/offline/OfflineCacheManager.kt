@@ -78,16 +78,66 @@ class OfflineCacheManager(private val context: Context) {
         return WebResourceResponse("application/javascript", "UTF-8", ByteArrayInputStream("/* native offline active */".toByteArray(Charsets.UTF_8)))
     }
 
-    fun requiresInternetOnly(url: String): Boolean {
+    fun isLoginOrRegisterUrl(url: String): Boolean {
+        val path = runCatching { URL(url).path.lowercase() }.getOrDefault("")
+        return path == "/user/login" ||
+            path == "/user/register" ||
+            path == "/login" ||
+            path == "/register" ||
+            path.startsWith("/forgot-password") ||
+            path.startsWith("/reset-password") ||
+            path.startsWith("/auth/")
+    }
+
+    fun isLiveExamAttendUrl(url: String): Boolean {
+        val path = runCatching { URL(url).path.lowercase() }.getOrDefault("")
+        if (!path.startsWith("/live-exam/")) return false
+        return path.indexOf("/live-exam/", startIndex = 1) != -1 || // /live-exam/category/.../subject/.../live-exam/{slug}
+            path.endsWith("/start") ||
+            path.endsWith("/submit") ||
+            path.endsWith("/retake") ||
+            path.endsWith("/retake/start") ||
+            path.endsWith("/omr/start")
+    }
+
+    fun isPaymentOrPurchaseUrl(url: String): Boolean {
         val lower = url.lowercase()
-        return (lower.contains("/live-exam/") && (lower.contains("/start") || lower.contains("/submit") || lower.contains("/retake"))) ||
-            lower.contains("/bkash") ||
+        return lower.contains("/bkash") ||
             lower.contains("/nagad") ||
             lower.contains("/checkout") ||
             lower.contains("/payment") ||
-            (lower.contains("/course/") && lower.contains("/enroll")) ||
+            lower.contains("/purchase-course") ||
+            (lower.contains("/course/") && lower.contains("/enroll"))
+    }
+
+    fun requiresInternetOnly(url: String): Boolean {
+        val lower = url.lowercase()
+        return isLiveExamAttendUrl(url) ||
+            isLoginOrRegisterUrl(url) ||
+            isPaymentOrPurchaseUrl(url) ||
             lower.contains("/self-test/generate") ||
             lower.contains("/ai/explain")
+    }
+
+    fun buildOfflineNoticeForUrl(url: String): WebResourceResponse {
+        return when {
+            isLoginOrRegisterUrl(url) -> buildOfflineNoticeResponse(
+                "লগইন / রেজিস্ট্রেশন-এর জন্য ইন্টারনেট প্রয়োজন",
+                "নতুন অ্যাকাউন্ট খুলতে বা লগইন করতে (Google, Email, Mobile) ইন্টারনেট চালু করুন। বাকি সব স্টাডি কনটেন্ট অফলাইনেই ব্যবহার করা যাবে!"
+            )
+            isLiveExamAttendUrl(url) -> buildOfflineNoticeResponse(
+                "লাইভ পরীক্ষায় অংশগ্রহণের জন্য ইন্টারনেট প্রয়োজন",
+                "লাইভ পরীক্ষা (Live Exam) দিতে ইন্টারনেট চালু করুন। তবে Routine, Archive, Fav, Syllabus ও Merit List আপনি অফলাইনেই দেখতে পারবেন!"
+            )
+            isPaymentOrPurchaseUrl(url) -> buildOfflineNoticeResponse(
+                "কোর্স কেনার জন্য ইন্টারনেট প্রয়োজন",
+                "Course Purchase (bKash/Nagad)-এর জন্য ইন্টারনেট চালু করুন।"
+            )
+            else -> buildOfflineNoticeResponse(
+                "ইন্টারনেট সংযোগ প্রয়োজন",
+                "এই ফিচারটির জন্য ইন্টারনেট চালু করুন। বাকি MCQ, Question Bank, Notes ও Live MCQ (Routine, Archive, Fav, Syllabus, Merit List) অফলাইনেই কাজ করবে!"
+            )
+        }
     }
 
     fun shouldCacheUrl(url: String): Boolean {
@@ -144,8 +194,12 @@ class OfflineCacheManager(private val context: Context) {
                 "https://t20mcq.com/mcq",
                 "https://t20mcq.com/question-bank",
                 "https://t20mcq.com/notes",
-                "https://t20mcq.com/omr-sheets",
                 "https://t20mcq.com/live-exam",
+                "https://t20mcq.com/live-exam/corrections",
+                "https://t20mcq.com/user/favourites",
+                "https://t20mcq.com/top-scorers/daily",
+                "https://t20mcq.com/omr-sheets",
+                "https://t20mcq.com/model-test",
                 "https://t20mcq.com/blog"
             )
             seeds.forEach {
@@ -153,7 +207,7 @@ class OfflineCacheManager(private val context: Context) {
                 if (crawledUrls.add(n)) queue.add(it)
             }
 
-            val maxPagesPerSession = 220
+            val maxPagesPerSession = 450
             var processed = 0
 
             try {
@@ -201,6 +255,10 @@ class OfflineCacheManager(private val context: Context) {
         return path.startsWith("/mcq") ||
             path.startsWith("/question-bank") ||
             path.startsWith("/notes") ||
+            path.startsWith("/live-exam") ||
+            path.startsWith("/model-test") ||
+            path.startsWith("/user/favourites") ||
+            path.startsWith("/top-scorers") ||
             path.startsWith("/omr-sheets") ||
             path.startsWith("/blog")
     }
